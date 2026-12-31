@@ -3,8 +3,10 @@
 #include "fs/gio_ptr.h"
 #include "imaging/image_limits.h"
 #include "imaging/raster_decoder.h"
+#include "imaging/raw_preview.h"
 #include "imaging/svg_rasterizer.h"
 #include "model/thumbnail_options.h"
+#include "render/core/image_orientation.h"
 #include "thumbnails/provider_process.h"
 
 #include <algorithm>
@@ -68,11 +70,27 @@ int luciole::runThumbnailWorker(std::span<const std::string_view> arguments) {
     }
     const GioPtr<GCancellable> cancel(g_cancellable_new());
     // No source pixel policy: a decode whose RGBA frame cannot fit the helper memory limit fails there anyway.
-    auto image = arguments[2] == "image/svg+xml" || arguments[2] == "image/svg+xml-compressed"
-        ? rasterizeSvg(
-              bytes, static_cast<int>(*side), false, static_cast<std::uint64_t>(kMaxSvgSourceSide * kMaxSvgSourceSide)
-          )
-        : decodeRasterImage(bytes, static_cast<int>(*side), kProviderMemoryBytes / 4, cancel.get(), arguments[2]);
+    std::expected<LoadedImageFile, std::string> image = std::unexpected("no supported thumbnail decoder");
+    if (arguments[2] == "image/svg+xml" || arguments[2] == "image/svg+xml-compressed") {
+      image = rasterizeSvg(
+          bytes, static_cast<int>(*side), false, static_cast<std::uint64_t>(kMaxSvgSourceSide * kMaxSvgSourceSide)
+      );
+    } else if (isRawImageMime(arguments[2])) {
+      if (const auto preview = extractRawPreview(bytes, static_cast<int>(*side))) {
+        image = decodeRasterImage(
+            preview->jpeg, static_cast<int>(*side), kProviderMemoryBytes / 4, cancel.get(), "image/jpeg"
+        );
+        if (image
+            && preview->orientation != ImageOrientation::Normal
+            && exifOrientation(preview->jpeg.data(), preview->jpeg.size()) == ImageOrientation::Normal) {
+          applyImageOrientation(image->rgba, image->width, image->height, preview->orientation);
+        }
+      } else {
+        image = decodeRasterImage(bytes, static_cast<int>(*side), kProviderMemoryBytes / 4, cancel.get(), arguments[2]);
+      }
+    } else {
+      image = decodeRasterImage(bytes, static_cast<int>(*side), kProviderMemoryBytes / 4, cancel.get(), arguments[2]);
+    }
     if (!image) {
       // Keep backend diagnostics bounded and on one line; never send the source filename.
       auto message = image.error().substr(0, 768);

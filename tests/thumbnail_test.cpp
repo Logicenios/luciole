@@ -5,6 +5,7 @@
 #include "imaging/pixbuf_image_decoder.h"
 #include "imaging/png_decoder.h"
 #include "imaging/raster_decoder.h"
+#include "imaging/raw_preview.h"
 #include "imaging/svg_rasterizer.h"
 #include "render/core/image_orientation.h"
 #include "render/core/image_resize.h"
@@ -1491,6 +1492,129 @@ namespace {
     pump.until([&] { return all->ready; });
     TEST_CHECK(static_cast<bool>(all->pixels));
   }
+  std::vector<std::uint8_t> solidJpeg(int width, int height, std::uint32_t rgba) {
+    const GioPtr<GdkPixbuf> pixbuf(gdk_pixbuf_new(GDK_COLORSPACE_RGB, false, 8, width, height));
+    gdk_pixbuf_fill(pixbuf.get(), rgba);
+    gchar* encoded = nullptr;
+    gsize size = 0;
+    TEST_CHECK(gdk_pixbuf_save_to_buffer(pixbuf.get(), &encoded, &size, "jpeg", nullptr, "quality", "95", nullptr));
+    std::vector<std::uint8_t> bytes(
+        reinterpret_cast<std::uint8_t*>(encoded), reinterpret_cast<std::uint8_t*>(encoded) + size
+    );
+    g_free(encoded);
+    return bytes;
+  }
+  void testRawPreviews(const Fixture& fixture) {
+    const auto put16 = [](std::vector<std::uint8_t>& out, std::uint16_t v) {
+      out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+      out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    const auto put32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+      for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+      }
+    };
+    const auto put32Be = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+      for (int i = 3; i >= 0; --i) {
+        out.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+      }
+    };
+
+    const auto smallJpeg = solidJpeg(160, 120, 0x2040f0ffU);
+    const auto largeJpeg = solidJpeg(640, 480, 0xf03020ffU);
+
+    // Olympus ORF header (magic 0x4F52) with IFD0 orientation = 6, IFD0 tiny JPEG, and IFD1 large preview.
+    std::vector<std::uint8_t> orf{'I', 'I'};
+    put16(orf, 0x4F52U);
+    put32(orf, 8U); // IFD0 at 8
+    const auto ifd1Offset = static_cast<std::uint32_t>(8U + 2U + 3U * 12U + 4U);
+    const auto smallOffset = static_cast<std::uint32_t>(ifd1Offset + 2U + 2U * 12U + 4U);
+    const auto largeOffset = static_cast<std::uint32_t>(smallOffset + smallJpeg.size());
+    put16(orf, 3U);
+    put16(orf, 0x0112U);
+    put16(orf, 3U);
+    put32(orf, 1U);
+    put16(orf, 6U);
+    put16(orf, 0U);
+    put16(orf, 0x0201U);
+    put16(orf, 4U);
+    put32(orf, 1U);
+    put32(orf, smallOffset);
+    put16(orf, 0x0202U);
+    put16(orf, 4U);
+    put32(orf, 1U);
+    put32(orf, static_cast<std::uint32_t>(smallJpeg.size()));
+    put32(orf, ifd1Offset);
+
+    put16(orf, 2U);
+    put16(orf, 0x0201U);
+    put16(orf, 4U);
+    put32(orf, 1U);
+    put32(orf, largeOffset);
+    put16(orf, 0x0202U);
+    put16(orf, 4U);
+    put32(orf, 1U);
+    put32(orf, static_cast<std::uint32_t>(largeJpeg.size()));
+    put32(orf, 0U);
+    orf.insert(orf.end(), smallJpeg.begin(), smallJpeg.end());
+    orf.insert(orf.end(), largeJpeg.begin(), largeJpeg.end());
+
+    const auto smallPick = luciole::extractRawPreview(orf, 128);
+    TEST_CHECK(smallPick && smallPick->orientation == ImageOrientation::Rotate90);
+    TEST_CHECK(smallPick->jpeg.size() == smallJpeg.size());
+
+    const auto largePick = luciole::extractRawPreview(orf, 256);
+    TEST_CHECK(largePick && largePick->orientation == ImageOrientation::Rotate90);
+    TEST_CHECK(largePick->jpeg.size() == largeJpeg.size());
+
+    // Fujifilm RAF header.
+    std::vector<std::uint8_t> raf(0x60U, 0U);
+    constexpr std::string_view kRafMagic = "FUJIFILMCCD-RAW ";
+    std::ranges::copy(kRafMagic, reinterpret_cast<char*>(raf.data()));
+    raf[0x54U] = 0U;
+    raf[0x55U] = 0U;
+    raf[0x56U] = 0U;
+    raf[0x57U] = 0x60U;
+    const auto rafLen = static_cast<std::uint32_t>(smallJpeg.size());
+    raf[0x58U] = static_cast<std::uint8_t>((rafLen >> 24U) & 0xFFU);
+    raf[0x59U] = static_cast<std::uint8_t>((rafLen >> 16U) & 0xFFU);
+    raf[0x5AU] = static_cast<std::uint8_t>((rafLen >> 8U) & 0xFFU);
+    raf[0x5BU] = static_cast<std::uint8_t>(rafLen & 0xFFU);
+    raf.insert(raf.end(), smallJpeg.begin(), smallJpeg.end());
+    const auto rafPick = luciole::extractRawPreview(raf, 128);
+    TEST_CHECK(rafPick && rafPick->jpeg.size() == smallJpeg.size());
+
+    // Canon CR3 ISO-BMFF container with PRVW box.
+    std::vector<std::uint8_t> cr3;
+    put32Be(cr3, 16U);
+    cr3.insert(cr3.end(), {'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0U, 0U, 0U, 1U});
+    const auto prvwSize = static_cast<std::uint32_t>(8U + 8U + smallJpeg.size());
+    put32Be(cr3, 8U + 16U + prvwSize);
+    cr3.insert(cr3.end(), {'u', 'u', 'i', 'd'});
+    cr3.insert(cr3.end(), 16U, 0xAAU);
+    put32Be(cr3, prvwSize);
+    cr3.insert(cr3.end(), {'P', 'R', 'V', 'W', 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
+    cr3.insert(cr3.end(), smallJpeg.begin(), smallJpeg.end());
+    const auto cr3Pick = luciole::extractRawPreview(cr3, 128);
+    TEST_CHECK(cr3Pick && cr3Pick->jpeg.size() == smallJpeg.size());
+
+    const std::array<std::uint8_t, 24> garbage{};
+    TEST_CHECK(!luciole::extractRawPreview(garbage, 256));
+    TEST_CHECK(luciole::isRawImageMime("image/x-olympus-orf"));
+    TEST_CHECK(luciole::isRawImageMime("image/x-nikon-nef"));
+    TEST_CHECK(!luciole::isRawImageMime("image/png"));
+
+    // End-to-end ThumbnailService check: rotates 640x480 preview to 192x256 portrait via IFD0 orientation.
+    Pump pump;
+    const auto path = fixture.root / "shoot.orf";
+    write(path, orf);
+    auto entry = source(path, pump);
+    entry.contentType = "image/x-olympus-orf";
+    luciole::ThumbnailService thumbnails;
+    const auto asset = thumbnails.request(entry, 256);
+    pump.until([&] { return asset && asset->ready; });
+    TEST_CHECK(asset->pixels && asset->pixels->width == 192 && asset->pixels->height == 256);
+  }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1526,6 +1650,7 @@ int main(int argc, char** argv) {
     testPublicationAndSourceChanges(fixture);
     testService(fixture);
     testNetworkFilesystemPolicy(fixture);
+    testRawPreviews(fixture);
     std::println("thumbnail checks passed");
     return 0;
   } catch (const std::exception& error) {

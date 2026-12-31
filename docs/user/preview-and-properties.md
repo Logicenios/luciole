@@ -18,7 +18,7 @@ In the quick preview, `Left` and `Right` step one item. `Up` and `Down` step one
 
 For text files, use **Expand text preview** in the header to give the text more room. Use the same button to collapse it.
 
-Images, video stills or embedded video covers, the first PDF page and embedded audio artwork depend on available decoders and helpers. Video previews are still images, not playback. See [optional features](installation.md#optional-features).
+Images (including embedded previews in camera RAW formats such as NEF, CR2, CR3, ARW, ORF, DNG and RAF), video stills or embedded video covers, the first PDF page and embedded audio artwork depend on available decoders and helpers. Video previews are still images, not playback. See [optional features](installation.md#optional-features).
 
 ## Use custom thumbnailers
 
