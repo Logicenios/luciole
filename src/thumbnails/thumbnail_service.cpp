@@ -5,6 +5,7 @@
 #include "fs/gio_ptr.h"
 #include "fs/native_listing.h"
 #include "fs/posix_fd.h"
+#include "imaging/archive_thumbnail.h"
 #include "thumbnails/installed_thumbnailers.h"
 #include "thumbnails/thumbnail_codec.h"
 #include "thumbnails/thumbnail_provider.h"
@@ -81,7 +82,8 @@ namespace {
     return mime.starts_with("image/")
         || mime.starts_with("video/")
         || mime.starts_with("audio/")
-        || mime == "application/pdf";
+        || mime == "application/pdf"
+        || luciole::hasArchiveThumbnailMime(mime);
   }
   LoadResult load(
       const luciole::DirectoryEntry& source, int side, const luciole::ThumbnailOptions& options,

@@ -296,6 +296,7 @@ operations_dep = declare_dependency(link_with: operations_lib, include_directori
 libpng = dependency('libpng')
 imaging_lib = static_library('luciole-imaging',
   files(
+    'src/imaging/archive_thumbnail.cpp',
     'src/imaging/pixbuf_image_decoder.cpp',
     'src/imaging/png_decoder.cpp',
     'src/imaging/raster_decoder.cpp',

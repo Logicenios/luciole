@@ -2,6 +2,7 @@
 #include "directory_fixture.h"
 #include "event_loop/glib_poll_source.h"
 #include "fs/gio_interop.h"
+#include "imaging/archive_thumbnail.h"
 #include "imaging/pixbuf_image_decoder.h"
 #include "imaging/png_decoder.h"
 #include "imaging/raster_decoder.h"
@@ -16,6 +17,8 @@
 #include "timestamp_fixture.h"
 
 #include <algorithm>
+#include <archive.h>
+#include <archive_entry.h>
 #include <chrono>
 #include <fcntl.h>
 #include <filesystem>
@@ -1491,6 +1494,67 @@ namespace {
     pump.until([&] { return all->ready; });
     TEST_CHECK(static_cast<bool>(all->pixels));
   }
+  std::vector<std::uint8_t>
+  storedZip(std::initializer_list<std::pair<std::string_view, std::vector<std::uint8_t>>> entries) {
+    std::vector<std::uint8_t> buffer(256U * 1024U);
+    std::size_t used = 0U;
+    auto* writer = archive_write_new();
+    TEST_CHECK(writer != nullptr);
+    TEST_CHECK(archive_write_set_format_zip(writer) == ARCHIVE_OK);
+    TEST_CHECK(archive_write_open_memory(writer, buffer.data(), buffer.size(), &used) == ARCHIVE_OK);
+    for (const auto& [name, payload] : entries) {
+      auto* entry = archive_entry_new();
+      TEST_CHECK(entry != nullptr);
+      const std::string nameStr(name);
+      archive_entry_set_pathname(entry, nameStr.c_str());
+      archive_entry_set_size(entry, static_cast<la_int64_t>(payload.size()));
+      archive_entry_set_filetype(entry, AE_IFREG);
+      archive_entry_set_perm(entry, 0644);
+      TEST_CHECK(archive_write_header(writer, entry) == ARCHIVE_OK);
+      TEST_CHECK(archive_write_data(writer, payload.data(), payload.size()) == static_cast<la_ssize_t>(payload.size()));
+      archive_entry_free(entry);
+    }
+    TEST_CHECK(archive_write_close(writer) == ARCHIVE_OK);
+    TEST_CHECK(archive_write_free(writer) == ARCHIVE_OK);
+    buffer.resize(used);
+    return buffer;
+  }
+  void testArchiveThumbnails(const Fixture& fixture) {
+    const auto smallPng = png(picture(32, 16));
+    const auto largePng = png(picture(64, 32));
+    const auto kra = storedZip({{"preview.png", smallPng}, {"mergedimage.png", largePng}});
+
+    const auto kraThumb = luciole::extractArchiveThumbnail(kra, "application/x-krita", 256);
+    TEST_CHECK(kraThumb && kraThumb->bytes == smallPng && kraThumb->mime == "image/png");
+    const auto kraPreview = luciole::extractArchiveThumbnail(kra, "application/x-krita", 512);
+    TEST_CHECK(kraPreview && kraPreview->bytes == largePng && kraPreview->mime == "image/png");
+
+    const auto threeMf = storedZip({{"Metadata/thumbnail.png", smallPng}});
+    const auto extracted3mf = luciole::extractArchiveThumbnail(threeMf, "model/3mf", 256);
+    TEST_CHECK(extracted3mf && extracted3mf->bytes == smallPng);
+
+    const auto fcstd = storedZip({{"thumbnails/Thumbnail.png", smallPng}});
+    const auto extractedFc = luciole::extractArchiveThumbnail(fcstd, "application/x-freecad", 256);
+    TEST_CHECK(extractedFc && extractedFc->bytes == smallPng);
+
+    const auto ora = storedZip({{"Thumbnails/thumbnail.png", smallPng}});
+    const auto extractedOra = luciole::extractArchiveThumbnail(ora, "image/openraster", 256);
+    TEST_CHECK(extractedOra && extractedOra->bytes == smallPng);
+
+    const auto emptyZip = storedZip({{"document.xml", {'<', 'a', '/', '>'}}});
+    TEST_CHECK(!luciole::extractArchiveThumbnail(emptyZip, "model/3mf", 256));
+
+    // End-to-end ThumbnailService decode for a Krita document.
+    Pump pump;
+    const auto path = fixture.root / "painting.kra";
+    write(path, kra);
+    auto entry = source(path, pump);
+    entry.contentType = "application/x-krita";
+    luciole::ThumbnailService thumbnails;
+    const auto asset = thumbnails.request(entry, 256);
+    pump.until([&] { return asset && asset->ready; });
+    TEST_CHECK(asset->pixels && asset->pixels->width == 32 && asset->pixels->height == 16);
+  }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1526,6 +1590,7 @@ int main(int argc, char** argv) {
     testPublicationAndSourceChanges(fixture);
     testService(fixture);
     testNetworkFilesystemPolicy(fixture);
+    testArchiveThumbnails(fixture);
     std::println("thumbnail checks passed");
     return 0;
   } catch (const std::exception& error) {
