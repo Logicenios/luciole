@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "fs/gio_ptr.h"
 #include "fs/posix_fd.h"
+#include "imaging/stl_rasterizer.h"
 #include "thumbnails/provider_process.h"
 #include "thumbnails/thumbnail_codec.h"
 #include "thumbnails/thumbnail_store.h"
@@ -366,10 +367,11 @@ std::expected<LoadedImageFile, std::string> luciole::renderThumbnailProvider(
     ThumbnailPurpose purpose
 ) {
   const bool image = mime.starts_with("image/");
+  const bool worker = image || isStlMime(mime);
   if (side < 1 || side > (image ? kMaxPreviewImageSide : 1024)) {
     return std::unexpected("invalid preview size");
   }
-  const std::size_t outputLimit = image
+  const std::size_t outputLimit = worker
       ? std::max(std::size_t{8U * 1024U * 1024U}, 12 + static_cast<std::size_t>(side) * side * 4)
       : 8U * 1024U * 1024U;
   const GString temporary(g_dir_make_tmp("luciole-thumbnail-XXXXXX", nullptr));
@@ -384,9 +386,9 @@ std::expected<LoadedImageFile, std::string> luciole::renderThumbnailProvider(
       std::filesystem::remove_all(path, error);
     }
   } cleanup{directory};
-  const auto output = directory / (mime.starts_with("image/") ? "result.rgba" : "result.png");
+  const auto output = directory / (worker ? "result.rgba" : "result.png");
   std::expected<void, std::string> success = std::unexpected("no supported thumbnail provider");
-  if (mime.starts_with("image/")) {
+  if (worker) {
     // Glycin transfers source pixels through a memfd before scaling. RLIMIT_FSIZE applies there too, so it allows
     // any frame that fits the helper memory limit. The private result remains separately validated against
     // outputLimit and the requested dimensions.
@@ -427,7 +429,7 @@ std::expected<LoadedImageFile, std::string> luciole::renderThumbnailProvider(
     success = runProviderProcess(std::move(arguments), sourceFd, cancellable);
   }
   if (!success) {
-    if (image && !g_cancellable_is_cancelled(cancellable)) {
+    if (worker && !g_cancellable_is_cancelled(cancellable)) {
       auto report = readThumbnailFile(output, 1024);
       if (report
           && report->size() > 4
@@ -444,7 +446,7 @@ std::expected<LoadedImageFile, std::string> luciole::renderThumbnailProvider(
   if (!encoded) {
     return std::unexpected("thumbnail provider exceeded output limits");
   }
-  if (mime.starts_with("image/")) {
+  if (worker) {
     return readThumbnailWorkerResult(std::move(*encoded), side);
   }
   auto decoded = readThumbnailPng(*encoded, side);

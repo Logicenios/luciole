@@ -5,6 +5,7 @@
 #include "imaging/pixbuf_image_decoder.h"
 #include "imaging/png_decoder.h"
 #include "imaging/raster_decoder.h"
+#include "imaging/stl_rasterizer.h"
 #include "imaging/svg_rasterizer.h"
 #include "render/core/image_orientation.h"
 #include "render/core/image_resize.h"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
@@ -1491,6 +1493,74 @@ namespace {
     pump.until([&] { return all->ready; });
     TEST_CHECK(static_cast<bool>(all->pixels));
   }
+  void testStlThumbnails(const Fixture& fixture) {
+    const auto put32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+      for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+      }
+    };
+    const auto putF32 = [&](std::vector<std::uint8_t>& out, float v) {
+      std::uint32_t bits = 0U;
+      std::memcpy(&bits, &v, sizeof(bits));
+      put32(out, bits);
+    };
+
+    std::vector<std::uint8_t> bin(80U, 0U);
+    put32(bin, 1U);
+    for (int i = 0; i < 3; ++i) {
+      putF32(bin, 0.0F);
+    }
+    putF32(bin, 0.0F);
+    putF32(bin, 0.0F);
+    putF32(bin, 0.0F);
+    putF32(bin, 10.0F);
+    putF32(bin, 0.0F);
+    putF32(bin, 0.0F);
+    putF32(bin, 5.0F);
+    putF32(bin, 10.0F);
+    putF32(bin, 5.0F);
+    bin.push_back(0U);
+    bin.push_back(0U);
+
+    const auto rendered = luciole::rasterizeStl(bin, 64);
+    TEST_CHECK(rendered && rendered->width == 64 && rendered->height == 64);
+    const auto cornerB = rendered->rgba[2U];
+    int litPixels = 0;
+    for (std::size_t i = 0U; i < rendered->rgba.size(); i += 4U) {
+      TEST_CHECK(rendered->rgba[i + 3U] == 255U);
+      if (rendered->rgba[i + 2U] > cornerB + 40U) {
+        ++litPixels;
+      }
+    }
+    TEST_CHECK(litPixels > 50);
+
+    constexpr std::string_view kAscii = "solid part\n"
+                                        "facet normal 0 0 1\n"
+                                        "  outer loop\n"
+                                        "    vertex 0 0 0\n"
+                                        "    vertex 1 0 0\n"
+                                        "    vertex 0 1 1\n"
+                                        "  endloop\n"
+                                        "endfacet\n"
+                                        "endsolid part\n";
+    const auto asciiRendered =
+        luciole::rasterizeStl({reinterpret_cast<const std::uint8_t*>(kAscii.data()), kAscii.size()}, 64);
+    TEST_CHECK(asciiRendered && asciiRendered->width == 64 && asciiRendered->height == 64);
+
+    const std::array<std::uint8_t, 16> bad{};
+    TEST_CHECK(!luciole::rasterizeStl(bad, 64));
+    TEST_CHECK(luciole::isStlMime("model/stl"));
+
+    Pump pump;
+    const auto path = fixture.root / "bracket.stl";
+    write(path, bin);
+    auto entry = source(path, pump);
+    entry.contentType = "model/stl";
+    luciole::ThumbnailService thumbnails;
+    const auto asset = thumbnails.request(entry, 128);
+    pump.until([&] { return asset && asset->ready; });
+    TEST_CHECK(asset->pixels && asset->pixels->width == 128 && asset->pixels->height == 128);
+  }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1526,6 +1596,7 @@ int main(int argc, char** argv) {
     testPublicationAndSourceChanges(fixture);
     testService(fixture);
     testNetworkFilesystemPolicy(fixture);
+    testStlThumbnails(fixture);
     std::println("thumbnail checks passed");
     return 0;
   } catch (const std::exception& error) {
